@@ -122,7 +122,7 @@ fun DriveReelsApp() {
         currentVideo?.let { v ->
             val id = v.uri.toString()
             history = (listOf(id) + history.filterNot { it == id }).take(500)
-            prefs.edit().putString("history", history.toSet()).apply()
+            prefs.edit().putStringSet("history", history.toSet()).apply()
         }
     }
 
@@ -221,7 +221,7 @@ private fun ReelPage(
     LaunchedEffect(loopVideo, muted) { player.repeatMode = if (loopVideo) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF; player.volume = if (muted) 0f else 1f }
     var paused by remember(video.uri) { mutableStateOf(false) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(factory = { ctx -> PlayerView(ctx).apply { useController = false; player = player } }, modifier = Modifier.fillMaxSize().pointerInput(video.uri) {
+        AndroidView(factory = { ctx -> PlayerView(ctx).apply { useController = false; this.player = player } }, modifier = Modifier.fillMaxSize().pointerInput(video.uri) {
             detectTapGestures(onTap = { paused = !paused; if (paused) player.pause() else player.play() })
         })
         Column(Modifier.align(Alignment.CenterEnd).padding(end = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
