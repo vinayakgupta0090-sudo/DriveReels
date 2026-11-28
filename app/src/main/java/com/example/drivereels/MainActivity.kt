@@ -1,26 +1,29 @@
-
 package com.example.drivereels
 
+import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.content.Intent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,706 +35,246 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.documentfile.provider.DocumentFile
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            DriveReelsApp()
-        }
+        setContent { DriveReelsApp() }
     }
 }
 
-data class ReelVideo(
-    val uri: Uri,
-    val name: String
-)
+data class ReelVideo(val uri: Uri, val name: String)
 
-@OptIn(ExperimentalFoundationApi::class)
+private enum class FeedMode { NORMAL, FLAGGED }
+
 @Composable
 fun DriveReelsApp() {
-
     val context = LocalContext.current
-
-    val prefs = remember {
-        context.getSharedPreferences("drive_reels", 0)
-    }
-
-    var folderUri by remember {
-        mutableStateOf(
-            prefs.getString("folder", null)?.let { Uri.parse(it) }
-        )
-    }
-
-    var videos by remember {
-        mutableStateOf<List<ReelVideo>>(emptyList())
-    }
-
-    var favourites by remember {
-        mutableStateOf<Set<String>>(
-            prefs.getStringSet("favourites", emptySet())
-                ?.toSet() ?: emptySet()
-        )
-    }
-
-    var bookmarks by remember {
-        mutableStateOf<Set<String>>(
-            prefs.getStringSet("bookmarks", emptySet())
-                ?.toSet() ?: emptySet()
-        )
-    }
-
-    var history by remember {
-        mutableStateOf<Set<String>>(
-            prefs.getStringSet("history", emptySet())
-                ?.toSet() ?: emptySet()
-        )
-    }
-
-    var shuffle by remember { mutableStateOf(false) }
+    val prefs = remember { context.getSharedPreferences("drive_reels", Context.MODE_PRIVATE) }
+    var folderUri by remember { mutableStateOf(prefs.getString("folder", null)?.let(Uri::parse)) }
+    var videos by remember { mutableStateOf<List<ReelVideo>>(emptyList()) }
+    var favourites by remember { mutableStateOf(prefs.getStringSet("favourites", emptySet())?.toSet() ?: emptySet()) }
+    var bookmarks by remember { mutableStateOf(prefs.getStringSet("bookmarks", emptySet())?.toSet() ?: emptySet()) }
+    var flags by remember { mutableStateOf(prefs.getStringSet("flags", emptySet())?.toSet() ?: emptySet()) }
+    var history by remember { mutableStateOf(prefs.getStringSet("history", emptySet())?.toList() ?: emptyList()) }
+    var shuffle by remember { mutableStateOf(true) }
     var loopVideo by remember { mutableStateOf(true) }
     var muted by remember { mutableStateOf(false) }
-
-    var showLibrary by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
-    var onlyFavourites by remember { mutableStateOf(false) }
-
+    var showLibrary by remember { mutableStateOf(false) }
+    var feedMode by remember { mutableStateOf(FeedMode.NORMAL) }
     var error by remember { mutableStateOf<String?>(null) }
+    var renameTarget by remember { mutableStateOf<ReelVideo?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var refreshKey by remember { mutableIntStateOf(0) }
+
+    fun persistSet(key: String, value: Set<String>) {
+        prefs.edit().putStringSet(key, value.toSet()).apply()
+    }
 
     fun scanFolder(uri: Uri) {
         try {
             val root = DocumentFile.fromTreeUri(context, uri)
-
-            videos = root?.listFiles()
-                ?.filter { file ->
-                    file.isFile &&
-                    (
-                        file.type?.startsWith("video/") == true ||
-                        file.name?.matches(
-                            Regex("(?i).*\\.(mp4|mkv|webm|mov|m4v|3gp)$")
-                        ) == true
-                    )
-                }
-                ?.map { file ->
-                    ReelVideo(
-                        uri = file.uri,
-                        name = file.name ?: "Video"
-                    )
-                }
-                ?.sortedBy { it.name.lowercase() }
-                ?: emptyList()
-
-            error = if (videos.isEmpty()) {
-                "No videos found. Check your selected folder."
-            } else {
-                null
-            }
-
-        } catch (e: Exception) {
-            error = "Could not read folder: ${e.localizedMessage}"
-        }
+            videos = root?.listFiles()?.filter { f ->
+                f.isFile && (f.type?.startsWith("video/") == true || f.name?.matches(Regex("(?i).*\\.(mp4|mkv|webm|mov|m4v|3gp)$")) == true)
+            }?.map { ReelVideo(it.uri, it.name ?: "Video") }?.sortedBy { it.name.lowercase() } ?: emptyList()
+            error = if (videos.isEmpty()) "No videos found in this folder." else null
+            refreshKey++
+        } catch (e: Exception) { error = "Could not read folder: ${e.localizedMessage}" }
     }
 
-    val folderPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
-
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            } catch (_: Exception) {
+            try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {
+                try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
             }
-
             folderUri = uri
-
-            prefs.edit()
-                .putString("folder", uri.toString())
-                .apply()
-
+            prefs.edit().putString("folder", uri.toString()).apply()
             scanFolder(uri)
         }
     }
 
-    LaunchedEffect(folderUri) {
-        folderUri?.let { scanFolder(it) }
-    }
+    LaunchedEffect(folderUri) { folderUri?.let { scanFolder(it) } }
 
-    val visibleVideos = remember(
-        videos,
-        onlyFavourites,
-        favourites,
-        shuffle
-    ) {
-        val filtered = if (onlyFavourites) {
-            videos.filter {
-                favourites.contains(it.uri.toString())
-            }
-        } else {
-            videos
+    val feedVideos = remember(videos, flags, feedMode, shuffle, refreshKey) {
+        val base = if (feedMode == FeedMode.FLAGGED) videos.filter { flags.contains(it.uri.toString()) } else videos
+        if (shuffle) base.shuffled() else base
+    }
+    val pagerState = rememberPagerState(pageCount = { feedVideos.size })
+    val currentIndex = pagerState.currentPage.coerceIn(0, (feedVideos.size - 1).coerceAtLeast(0))
+    val currentVideo = feedVideos.getOrNull(currentIndex)
+
+    LaunchedEffect(currentVideo?.uri) {
+        currentVideo?.let { v ->
+            val id = v.uri.toString()
+            history = (listOf(id) + history.filterNot { it == id }).take(500)
+            prefs.edit().putString("history", history.toSet()).apply()
         }
-
-        if (shuffle) filtered.shuffled() else filtered
     }
 
-    val pagerState = rememberPagerState(
-        pageCount = { visibleVideos.size }
-    )
+    LaunchedEffect(feedVideos, currentIndex) {
+        if (feedVideos.isNotEmpty()) RollingPrefetcher.update(context, feedVideos, currentIndex)
+    }
 
-    MaterialTheme(
-        colorScheme = darkColorScheme()
-    ) {
-
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black)
-        ) {
-
+    MaterialTheme(colorScheme = darkColorScheme()) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
             when {
-
-                showSettings -> {
-
-                    SettingsScreen(
-                        loop = loopVideo,
-                        onLoop = { loopVideo = it },
-                        muted = muted,
-                        onMuted = { muted = it },
-                        onBack = { showSettings = false },
-                        onChooseFolder = {
-                            folderPicker.launch(null)
-                        }
-                    )
+                showSettings -> SettingsScreen(loopVideo, { loopVideo = it }, muted, { muted = it }, { showSettings = false }, { folderPicker.launch(null) })
+                showLibrary -> LibraryScreen(videos, favourites, bookmarks, flags, history.toSet(), { showLibrary = false }) { selected ->
+                    val idx = feedVideos.indexOfFirst { it.uri == selected.uri }
+                    if (idx >= 0) { /* feed remains available when library closes */ }
+                    showLibrary = false
                 }
-
-                showLibrary -> {
-
-                    LibraryScreen(
-                        videos = videos,
-                        favourites = favourites,
-                        bookmarks = bookmarks,
-                        history = history,
-                        onBack = {
-                            showLibrary = false
-                        },
-                        onPick = {
-                            showLibrary = false
-                        }
-                    )
-                }
-
-                visibleVideos.isEmpty() -> {
-
-                    EmptyScreen(
-                        error = error,
-                        hasFolder = folderUri != null,
-                        onChoose = {
-                            folderPicker.launch(null)
-                        },
-                        onLibrary = {
-                            showLibrary = true
-                        }
-                    )
-                }
-
+                feedVideos.isEmpty() -> EmptyScreen(error, folderUri != null, { folderPicker.launch(null) }, { showLibrary = true })
                 else -> {
-
-                    val current = visibleVideos.getOrNull(
-                        pagerState.currentPage
-                    )
-
-                    LaunchedEffect(current?.uri) {
-                        current?.let { video ->
-
-                            val id = video.uri.toString()
-
-                            history = history + id
-
-                            prefs.edit()
-                                .putStringSet(
-                                    "history",
-                                    history.toSet()
-                                )
-                                .apply()
-                        }
-                    }
-
-                    VerticalPager(
-                        state = pagerState,
-                        modifier = Modifier.fillMaxSize()
-                    ) { page ->
-
-                        val video = visibleVideos[page]
-
-                        val videoId = video.uri.toString()
-
+                    VerticalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+                        val video = feedVideos[page]
+                        val id = video.uri.toString()
                         ReelPage(
                             video = video,
                             isCurrent = page == pagerState.currentPage,
                             loopVideo = loopVideo,
                             muted = muted,
-
-                            isFavourite = favourites.contains(videoId),
-
-                            isBookmarked = bookmarks.contains(videoId),
-
-                            onFavourite = {
-
-                                favourites = if (
-                                    favourites.contains(videoId)
-                                ) {
-                                    favourites - videoId
-                                } else {
-                                    favourites + videoId
-                                }
-
-                                prefs.edit()
-                                    .putStringSet(
-                                        "favourites",
-                                        favourites.toSet()
-                                    )
-                                    .apply()
-                            },
-
-                            onBookmark = {
-
-                                bookmarks = if (
-                                    bookmarks.contains(videoId)
-                                ) {
-                                    bookmarks - videoId
-                                } else {
-                                    bookmarks + videoId
-                                }
-
-                                prefs.edit()
-                                    .putStringSet(
-                                        "bookmarks",
-                                        bookmarks.toSet()
-                                    )
-                                    .apply()
-                            }
+                            isFavourite = favourites.contains(id),
+                            isBookmarked = bookmarks.contains(id),
+                            isFlagged = flags.contains(id),
+                            onFavourite = { favourites = if (id in favourites) favourites - id else favourites + id; persistSet("favourites", favourites) },
+                            onBookmark = { bookmarks = if (id in bookmarks) bookmarks - id else bookmarks + id; persistSet("bookmarks", bookmarks) },
+                            onFlag = { flags = if (id in flags) flags - id else flags + id; persistSet("flags", flags); refreshKey++ },
+                            onRename = { renameTarget = video; renameText = video.name }
                         )
                     }
-
-                    Column(
-                        Modifier
-                            .align(Alignment.TopStart)
-                            .fillMaxWidth()
-                            .padding(12.dp)
-                    ) {
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-
-                            Text(
-                                "DRIVEREELS",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = Color.White
-                            )
-
+                    Column(Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("DRIVEREELS", color = Color.White, style = MaterialTheme.typography.titleLarge)
                             Spacer(Modifier.weight(1f))
-
-                            IconButton(
-                                onClick = {
-                                    shuffle = !shuffle
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.Shuffle,
-                                    "Shuffle",
-                                    tint = if (shuffle) {
-                                        Color.Cyan
-                                    } else {
-                                        Color.White
-                                    }
-                                )
+                            IconButton(onClick = { shuffle = true; refreshKey++ }) { Icon(Icons.Default.Shuffle, "Shuffle", tint = Color.Cyan) }
+                            IconButton(onClick = { feedMode = if (feedMode == FeedMode.NORMAL) FeedMode.FLAGGED else FeedMode.NORMAL; refreshKey++ }) {
+                                Icon(Icons.Default.Flag, "Switch feed", tint = if (feedMode == FeedMode.FLAGGED) Color.Red else Color.White)
                             }
-
-                            IconButton(
-                                onClick = {
-                                    onlyFavourites = !onlyFavourites
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.Favorite,
-                                    "Favourites feed",
-                                    tint = if (onlyFavourites) {
-                                        Color.Red
-                                    } else {
-                                        Color.White
-                                    }
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    showLibrary = true
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.FolderOpen,
-                                    "Library",
-                                    tint = Color.White
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    showSettings = true
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.Settings,
-                                    "Settings",
-                                    tint = Color.White
-                                )
-                            }
+                            IconButton(onClick = { showLibrary = true }) { Icon(Icons.Default.FolderOpen, "Library", tint = Color.White) }
+                            IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Settings", tint = Color.White) }
                         }
+                        Text(if (feedMode == FeedMode.FLAGGED) "FLAGGED FEED" else "NORMAL FEED · RANDOM", color = Color.LightGray, style = MaterialTheme.typography.labelSmall)
                     }
-
-                    current?.let { video ->
-
-                        Text(
-                            video.name,
-                            Modifier
-                                .align(Alignment.BottomStart)
-                                .padding(
-                                    start = 18.dp,
-                                    bottom = 28.dp,
-                                    end = 90.dp
-                                ),
-                            color = Color.White,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    currentVideo?.let { Text(it.name, Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = 25.dp, end = 90.dp), color = Color.White, maxLines = 2, overflow = TextOverflow.Ellipsis) }
                 }
             }
         }
-    }
-}
 
-@Composable
-fun ReelPage(
-    video: ReelVideo,
-    isCurrent: Boolean,
-    loopVideo: Boolean,
-    muted: Boolean,
-    isFavourite: Boolean,
-    isBookmarked: Boolean,
-    onFavourite: () -> Unit,
-    onBookmark: () -> Unit
-) {
-
-    val context = LocalContext.current
-
-    val cache = remember {
-        VideoCache.get(context)
-    }
-
-    val player = remember(video.uri) {
-
-        val upstream = DefaultDataSource.Factory(context)
-
-        val cacheFactory = CacheDataSource.Factory()
-            .setCache(cache)
-            .setUpstreamDataSourceFactory(upstream)
-
-        ExoPlayer.Builder(context)
-            .build()
-            .apply {
-
-                setMediaSource(
-                    ProgressiveMediaSource.Factory(cacheFactory)
-                        .createMediaSource(
-                            MediaItem.fromUri(video.uri)
-                        )
-                )
-
-                repeatMode = if (loopVideo) {
-                    Player.REPEAT_MODE_ONE
-                } else {
-                    Player.REPEAT_MODE_OFF
-                }
-
-                volume = if (muted) 0f else 1f
-
-                prepare()
-            }
-    }
-
-    DisposableEffect(player) {
-        onDispose {
-            player.release()
-        }
-    }
-
-    LaunchedEffect(isCurrent) {
-        if (isCurrent) {
-            player.playWhenReady = true
-        } else {
-            player.pause()
-        }
-    }
-
-    LaunchedEffect(loopVideo, muted) {
-
-        player.repeatMode = if (loopVideo) {
-            Player.REPEAT_MODE_ONE
-        } else {
-            Player.REPEAT_MODE_OFF
-        }
-
-        player.volume = if (muted) 0f else 1f
-    }
-
-    var paused by remember(video.uri) {
-        mutableStateOf(false)
-    }
-
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-    ) {
-
-        AndroidView(
-            factory = { ctx ->
-
-                PlayerView(ctx).apply {
-                    useController = false
-                    this.player = player
-                }
-            },
-
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(video.uri) {
-
-                    detectTapGestures(
-                        onTap = {
-
-                            paused = !paused
-
-                            if (paused) {
-                                player.pause()
-                            } else {
-                                player.play()
-                            }
+        if (renameTarget != null) {
+            AlertDialog(
+                onDismissRequest = { renameTarget = null },
+                title = { Text("Rename video") },
+                text = { OutlinedTextField(value = renameText, onValueChange = { renameText = it }, singleLine = true, label = { Text("File name") }) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val target = renameTarget
+                        if (target != null && renameText.isNotBlank()) {
+                            val doc = DocumentFile.fromSingleUri(context, target.uri)
+                            val renamed = doc?.renameTo(renameText.trim()) ?: false
+                            if (renamed) folderUri?.let { scanFolder(it) } else error = "Rename failed. This Drive provider may not allow renaming this file."
                         }
-                    )
-                }
-        )
-
-        Column(
-            Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 12.dp),
-
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-
-            IconButton(
-                onClick = onFavourite,
-                modifier = Modifier
-                    .size(52.dp)
-                    .background(
-                        Color(0x55000000),
-                        CircleShape
-                    )
-            ) {
-
-                Icon(
-                    Icons.Default.Favorite,
-                    "Like",
-                    tint = if (isFavourite) {
-                        Color.Red
-                    } else {
-                        Color.White
-                    }
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            IconButton(
-                onClick = onBookmark,
-                modifier = Modifier
-                    .size(52.dp)
-                    .background(
-                        Color(0x55000000),
-                        CircleShape
-                    )
-            ) {
-
-                Icon(
-                    Icons.Default.Bookmark,
-                    "Bookmark",
-                    tint = if (isBookmarked) {
-                        Color.Yellow
-                    } else {
-                        Color.White
-                    }
-                )
-            }
-        }
-
-        if (paused) {
-
-            Text(
-                "Ⅱ",
-                Modifier.align(Alignment.Center),
-                color = Color.White,
-                style = MaterialTheme.typography.displayLarge
-            )
-        }
-    }
-}
-
-@Composable
-fun EmptyScreen(
-    error: String?,
-    hasFolder: Boolean,
-    onChoose: () -> Unit,
-    onLibrary: () -> Unit
-) {
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .padding(28.dp),
-
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-
-        Icon(
-            Icons.Default.FolderOpen,
-            null,
-            tint = Color.White,
-            modifier = Modifier.size(64.dp)
-        )
-
-        Spacer(Modifier.height(18.dp))
-
-        Text(
-            "Your videos. Your feed.",
-            style = MaterialTheme.typography.headlineSmall,
-            color = Color.White
-        )
-
-        Spacer(Modifier.height(8.dp))
-
-        Text(
-            error ?: "Choose a Google Drive folder to start watching.",
-            color = Color.LightGray
-        )
-
-        Spacer(Modifier.height(20.dp))
-
-        Button(onClick = onChoose) {
-            Text(
-                if (hasFolder) {
-                    "Choose another folder"
-                } else {
-                    "Connect Google Drive folder"
-                }
-            )
-        }
-
-        TextButton(onClick = onLibrary) {
-            Text("Library", color = Color.White)
-        }
-
-        Text(
-            "Open the navigation menu in the folder picker and select Google Drive.",
-            color = Color.Gray,
-            style = MaterialTheme.typography.bodySmall
-        )
-    }
-}
-
-@Composable
-fun LibraryScreen(
-    videos: List<ReelVideo>,
-    favourites: Set<String>,
-    bookmarks: Set<String>,
-    history: Set<String>,
-    onBack: () -> Unit,
-    onPick: (ReelVideo) -> Unit
-) {
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Color(0xFF101010))
-            .padding(16.dp)
-    ) {
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
-            Text(
-                "Your library",
-                color = Color.White,
-                style = MaterialTheme.typography.headlineSmall
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            TextButton(onClick = onBack) {
-                Text("Close")
-            }
-        }
-
-        Text(
-            "${videos.size} videos · ${favourites.size} likes · ${bookmarks.size} bookmarks · ${history.size} watched",
-            color = Color.LightGray
-        )
-
-        Spacer(Modifier.height(12.dp))
-
-        videos.forEach { video ->
-
-            val id = video.uri.toString()
-
-            TextButton(
-                onClick = {
-                    onPick(video)
+                        renameTarget = null
+                    }) { Text("Save") }
                 },
-                modifier = Modifier.fillMaxWidth()
-            ) {
+                dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("Cancel") } }
+            )
+        }
+    }
+}
 
-                Text(
-                    video.name,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+@Composable
+private fun ReelPage(
+    video: ReelVideo, isCurrent: Boolean, loopVideo: Boolean, muted: Boolean,
+    isFavourite: Boolean, isBookmarked: Boolean, isFlagged: Boolean,
+    onFavourite: () -> Unit, onBookmark: () -> Unit, onFlag: () -> Unit, onRename: () -> Unit
+) {
+    val context = LocalContext.current
+    val cache = remember { VideoCache.get(context) }
+    val player = remember(video.uri) {
+        val upstream = DefaultDataSource.Factory(context)
+        val cacheFactory = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(upstream).setCacheKeyFactory { it.key ?: it.uri.toString() }
+        ExoPlayer.Builder(context).build().apply {
+            setMediaSource(ProgressiveMediaSource.Factory(cacheFactory).createMediaSource(MediaItem.fromUri(video.uri)))
+            repeatMode = if (loopVideo) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+            volume = if (muted) 0f else 1f
+            prepare()
+        }
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    LaunchedEffect(isCurrent) { if (isCurrent) player.playWhenReady = true else player.pause() }
+    LaunchedEffect(loopVideo, muted) { player.repeatMode = if (loopVideo) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF; player.volume = if (muted) 0f else 1f }
+    var paused by remember(video.uri) { mutableStateOf(false) }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(factory = { ctx -> PlayerView(ctx).apply { useController = false; player = player } }, modifier = Modifier.fillMaxSize().pointerInput(video.uri) {
+            detectTapGestures(onTap = { paused = !paused; if (paused) player.pause() else player.play() })
+        })
+        Column(Modifier.align(Alignment.CenterEnd).padding(end = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            SideAction(Icons.Default.Favorite, if (isFavourite) Color.Red else Color.White, "Like", onFavourite)
+            SideAction(Icons.Default.Bookmark, if (isBookmarked) Color.Yellow else Color.White, "Bookmark", onBookmark)
+            SideAction(Icons.Default.Flag, if (isFlagged) Color.Red else Color.White, "Flag", onFlag)
+            SideAction(Icons.Default.Edit, Color.White, "Rename", onRename)
+        }
+        if (paused) Text("Ⅱ", Modifier.align(Alignment.Center), color = Color.White, style = MaterialTheme.typography.displayLarge)
+    }
+}
 
-                Spacer(Modifier.weight(1f))
+@Composable
+private fun SideAction(icon: androidx.compose.ui.graphics.vector.ImageVector, tint: Color, description: String, action: () -> Unit) {
+    IconButton(onClick = action, modifier = Modifier.size(50.dp).background(Color(0x55000000), CircleShape)) {
+        Icon(icon, description, tint = tint)
+    }
+    Spacer(Modifier.height(9.dp))
+}
 
-                if (favourites.contains(id)) {
-                    Text("♥", color = Color.Red)
-                }
+@Composable
+private fun EmptyScreen(error: String?, hasFolder: Boolean, onChoose: () -> Unit, onLibrary: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(Icons.Default.FolderOpen, null, tint = Color.White, modifier = Modifier.size(64.dp))
+        Spacer(Modifier.height(18.dp))
+        Text("Your videos. Your feed.", style = MaterialTheme.typography.headlineSmall, color = Color.White)
+        Spacer(Modifier.height(8.dp))
+        Text(error ?: "Choose a Google Drive folder to start watching.", color = Color.LightGray)
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onChoose) { Text(if (hasFolder) "Choose another folder" else "Choose Drive folder") }
+        TextButton(onClick = onLibrary) { Text("Library", color = Color.White) }
+        Text("In the folder picker, open the navigation menu and select Google Drive.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+    }
+}
 
-                if (bookmarks.contains(id)) {
-                    Text(" 🔖 ")
+@Composable
+private fun LibraryScreen(videos: List<ReelVideo>, favourites: Set<String>, bookmarks: Set<String>, flags: Set<String>, history: Set<String>, onBack: () -> Unit, onPick: (ReelVideo) -> Unit) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF101010)).padding(16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Library", color = Color.White, style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.weight(1f)); TextButton(onClick = onBack) { Text("Close") }
+        }
+        Text("${videos.size} videos · ${favourites.size} likes · ${bookmarks.size} bookmarks · ${flags.size} flagged · ${history.size} watched", color = Color.LightGray)
+        LazyColumn {
+            items(videos, key = { it.uri.toString() }) { video ->
+                val id = video.uri.toString()
+                TextButton(onClick = { onPick(video) }, modifier = Modifier.fillMaxWidth()) {
+                    Text(video.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.weight(1f))
+                    if (id in favourites) Text("♥", color = Color.Red)
+                    if (id in bookmarks) Text(" 🔖 ")
+                    if (id in flags) Text(" ⚑", color = Color.Red)
+                    if (id in history) Text(" ✓", color = Color.Gray)
                 }
             }
         }
@@ -739,100 +282,52 @@ fun LibraryScreen(
 }
 
 @Composable
-fun SettingsScreen(
-    loop: Boolean,
-    onLoop: (Boolean) -> Unit,
-    muted: Boolean,
-    onMuted: (Boolean) -> Unit,
-    onBack: () -> Unit,
-    onChooseFolder: () -> Unit
-) {
-
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Color(0xFF101010))
-            .padding(20.dp)
-    ) {
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
-            Text(
-                "Settings",
-                color = Color.White,
-                style = MaterialTheme.typography.headlineSmall
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            TextButton(onClick = onBack) {
-                Text("Done")
-            }
-        }
-
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
-            Text(
-                "Loop current video",
-                color = Color.White
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            Switch(loop, onLoop)
-        }
-
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-
-            Text(
-                "Mute videos",
-                color = Color.White
-            )
-
-            Spacer(Modifier.weight(1f))
-
-            Switch(muted, onMuted)
-        }
-
-        Button(
-            onClick = onChooseFolder,
-            modifier = Modifier.padding(top = 18.dp)
-        ) {
-            Text("Change Drive folder")
-        }
-
-        Text(
-            "Offline cache: up to 500 MB of recently played video data may be cached automatically. This is temporary cache, not a permanent offline download.",
-            color = Color.LightGray,
-            modifier = Modifier.padding(top = 16.dp)
-        )
+private fun SettingsScreen(loop: Boolean, onLoop: (Boolean) -> Unit, muted: Boolean, onMuted: (Boolean) -> Unit, onBack: () -> Unit, onChooseFolder: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Color(0xFF101010)).padding(20.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) { Text("Settings", color = Color.White, style = MaterialTheme.typography.headlineSmall); Spacer(Modifier.weight(1f)); TextButton(onClick = onBack) { Text("Done") } }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Loop current video", color = Color.White); Spacer(Modifier.weight(1f)); Switch(loop, onLoop) }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { Text("Mute videos", color = Color.White); Spacer(Modifier.weight(1f)); Switch(muted, onMuted) }
+        Button(onClick = onChooseFolder, modifier = Modifier.padding(top = 18.dp)) { Text("Change Drive folder") }
+        Text("Smart cache: keeps a rolling window of nearby videos within a 500 MB cache limit. Upcoming videos are preloaded in small chunks where the Drive provider supports ranged reads.", color = Color.LightGray, modifier = Modifier.padding(top = 16.dp))
     }
 }
 
 private object VideoCache {
+    @Volatile private var instance: SimpleCache? = null
+    fun get(context: Context): SimpleCache = instance ?: synchronized(this) {
+        instance ?: SimpleCache(File(context.cacheDir, "video_cache"), LeastRecentlyUsedCacheEvictor(500L * 1024L * 1024L)).also { instance = it }
+    }
+}
 
-    @Volatile
-    private var instance: SimpleCache? = null
+/** Preloads a small prefix of the five upcoming videos. Cache remains bounded by the 500 MB LRU evictor. */
+private object RollingPrefetcher {
+    private val executor = Executors.newSingleThreadExecutor()
+    private const val PREFETCH_BYTES = 8L * 1024L * 1024L // approximate 15–30 seconds, bitrate-dependent
+    private val scheduled = mutableSetOf<String>()
 
-    fun get(context: android.content.Context): SimpleCache {
-
-        return instance ?: synchronized(this) {
-
-            instance ?: SimpleCache(
-                File(context.cacheDir, "video_cache"),
-                LeastRecentlyUsedCacheEvictor(
-                    500L * 1024L * 1024L
-                )
-            ).also {
-                instance = it
+    @Synchronized fun update(context: Context, videos: List<ReelVideo>, currentIndex: Int) {
+        if (videos.isEmpty()) return
+        val cache = VideoCache.get(context)
+        val keepFrom = (currentIndex - 5).coerceAtLeast(0)
+        val keepTo = (currentIndex + 5).coerceAtMost(videos.lastIndex)
+        val keepUris = videos.subList(keepFrom, keepTo + 1).map { it.uri.toString() }.toSet()
+        videos.filter { it.uri.toString() !in keepUris }.forEach { cache.removeResource(it.uri.toString()) }
+        val upcoming = ((currentIndex + 1)..(currentIndex + 5).coerceAtMost(videos.lastIndex)).mapNotNull { videos.getOrNull(it) }
+        upcoming.forEach { video ->
+            val key = video.uri.toString()
+            if (scheduled.add(key)) {
+                executor.execute {
+                    try {
+                        val upstream = DefaultDataSource.Factory(context.applicationContext)
+                        val cacheDataSource = CacheDataSource.Factory().setCache(cache).setUpstreamDataSourceFactory(upstream).setCacheKeyFactory { it.key ?: it.uri.toString() }.createDataSource()
+                        val spec = DataSpec.Builder().setUri(video.uri).setPosition(0).setLength(PREFETCH_BYTES).setKey(key).build()
+                        CacheWriter(cacheDataSource, spec, null, null).cache()
+                    } catch (_: Exception) {
+                        // Playback will stream normally if prefetch is unsupported or the file is shorter.
+                    } finally {
+                        synchronized(this) { scheduled.remove(key) }
+                    }
+                }
             }
         }
     }
