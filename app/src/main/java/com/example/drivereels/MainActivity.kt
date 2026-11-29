@@ -49,6 +49,8 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.concurrent.Executors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
 private fun readRecentQueue(raw: String?): List<String> {
@@ -66,6 +68,40 @@ private fun writeRecentQueue(items: List<String>): String {
     val array = JSONArray()
     items.take(100).forEach { array.put(it) }
     return array.toString()
+}
+
+private suspend fun scanDriveFolder(context: Context, uri: Uri): List<ReelVideo> = withContext(Dispatchers.IO) {
+    val root = DocumentFile.fromTreeUri(context, uri)
+        ?: throw IllegalStateException("The selected folder is no longer accessible. Please select it again.")
+    if (!root.isDirectory) throw IllegalStateException("The selected location is not a folder.")
+
+    val results = LinkedHashMap<String, ReelVideo>()
+    val visited = HashSet<String>()
+    val pending = ArrayDeque<DocumentFile>()
+    pending.add(root)
+    val extensions = setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "3gpp", "avi", "mpeg", "mpg", "ts", "m2ts", "mts", "flv", "wmv", "ogv")
+
+    while (pending.isNotEmpty()) {
+        val directory = pending.removeFirst()
+        if (!visited.add(directory.uri.toString())) continue
+        val children = directory.listFiles() // SAF provider call is deliberately off the UI thread.
+        for (file in children) {
+            try {
+                when {
+                    file.isDirectory -> pending.add(file)
+                    file.isFile -> {
+                        val name = file.name.orEmpty()
+                        val extension = name.substringAfterLast('.', "").lowercase()
+                        val isVideo = file.type?.startsWith("video/", ignoreCase = true) == true || extension in extensions
+                        if (isVideo) results[file.uri.toString()] = ReelVideo(file.uri, name.ifBlank { "Video" })
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore an individual inaccessible item and continue scanning.
+            }
+        }
+    }
+    results.values.sortedBy { it.name.lowercase() }
 }
 
 class MainActivity : ComponentActivity() {
@@ -104,23 +140,14 @@ fun DriveReelsApp() {
     var showLibrary by remember { mutableStateOf(false) }
     var feedMode by remember { mutableStateOf(FeedMode.NORMAL) }
     var error by remember { mutableStateOf<String?>(null) }
+    var isScanning by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<ReelVideo?>(null) }
     var renameText by remember { mutableStateOf("") }
     var refreshKey by remember { mutableIntStateOf(0) }
+    var scanNonce by remember { mutableIntStateOf(0) }
 
     fun persistSet(key: String, value: Set<String>) {
         prefs.edit().putStringSet(key, value.toSet()).apply()
-    }
-
-    fun scanFolder(uri: Uri) {
-        try {
-            val root = DocumentFile.fromTreeUri(context, uri)
-            videos = root?.listFiles()?.filter { f ->
-                f.isFile && (f.type?.startsWith("video/") == true || f.name?.matches(Regex("(?i).*\\.(mp4|mkv|webm|mov|m4v|3gp)$")) == true)
-            }?.map { ReelVideo(it.uri, it.name ?: "Video") }?.sortedBy { it.name.lowercase() } ?: emptyList()
-            error = if (videos.isEmpty()) "No videos found in this folder." else null
-            refreshKey++
-        } catch (e: Exception) { error = "Could not read folder: ${e.localizedMessage}" }
     }
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -130,11 +157,32 @@ fun DriveReelsApp() {
             }
             folderUri = uri
             prefs.edit().putString("folder", uri.toString()).apply()
-            scanFolder(uri)
+            videos = emptyList()
+            error = null
+            scanNonce++
         }
     }
 
-    LaunchedEffect(folderUri) { folderUri?.let { scanFolder(it) } }
+    LaunchedEffect(folderUri, scanNonce) {
+        val selected = folderUri
+        if (selected != null) {
+            isScanning = true
+            error = null
+            try {
+                val scanned = scanDriveFolder(context, selected)
+                videos = scanned
+                error = if (scanned.isEmpty()) "No videos were returned by the selected folder provider. Check that Drive access is still granted, then try selecting the folder again." else null
+                refreshKey++
+            } catch (e: Exception) {
+                videos = emptyList()
+                error = "Could not scan folder: ${e.localizedMessage ?: "Unknown error"}"
+            } finally {
+                isScanning = false
+            }
+        } else {
+            videos = emptyList()
+        }
+    }
 
     fun makeNextFeedCycle(): List<ReelVideo> {
         val base = if (feedMode == FeedMode.FLAGGED) {
@@ -202,6 +250,7 @@ fun DriveReelsApp() {
                     if (idx >= 0) { /* feed remains available when library closes */ }
                     showLibrary = false
                 }
+                isScanning -> LoadingScreen()
                 feedVideos.isEmpty() -> EmptyScreen(error, folderUri != null, { folderPicker.launch(null) }, { showLibrary = true })
                 else -> {
                     VerticalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
@@ -250,7 +299,7 @@ fun DriveReelsApp() {
                         if (target != null && renameText.isNotBlank()) {
                             val doc = DocumentFile.fromSingleUri(context, target.uri)
                             val renamed = doc?.renameTo(renameText.trim()) ?: false
-                            if (renamed) folderUri?.let { scanFolder(it) } else error = "Rename failed. This Drive provider may not allow renaming this file."
+                            if (renamed) { error = null; videos = emptyList(); scanNonce++ } else error = "Rename failed. This Drive provider may not allow renaming this file."
                         }
                         renameTarget = null
                     }) { Text("Save") }
@@ -306,13 +355,28 @@ private fun SideAction(icon: androidx.compose.ui.graphics.vector.ImageVector, ti
 }
 
 @Composable
+private fun LoadingScreen() {
+    Column(
+        Modifier.fillMaxSize().background(Color.Black).padding(28.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        CircularProgressIndicator(color = Color.White)
+        Spacer(Modifier.height(20.dp))
+        Text("Loading your videos…", color = Color.White, style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(8.dp))
+        Text("Scanning the selected Drive folder. Large folders may take a little while.", color = Color.LightGray)
+    }
+}
+
+@Composable
 private fun EmptyScreen(error: String?, hasFolder: Boolean, onChoose: () -> Unit, onLibrary: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Icon(Icons.Default.FolderOpen, null, tint = Color.White, modifier = Modifier.size(64.dp))
         Spacer(Modifier.height(18.dp))
         Text("Your videos. Your feed.", style = MaterialTheme.typography.headlineSmall, color = Color.White)
         Spacer(Modifier.height(8.dp))
-        Text(error ?: "Choose a Google Drive folder to start watching.", color = Color.LightGray)
+        Text(error ?: if (hasFolder) "No videos found. Try selecting the folder again." else "Choose a Google Drive folder to start watching.", color = Color.LightGray)
         Spacer(Modifier.height(20.dp))
         Button(onClick = onChoose) { Text(if (hasFolder) "Choose another folder" else "Choose Drive folder") }
         TextButton(onClick = onLibrary) { Text("Library", color = Color.White) }
