@@ -49,6 +49,24 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.concurrent.Executors
+import org.json.JSONArray
+
+private fun readRecentQueue(raw: String?): List<String> {
+    return try {
+        val array = JSONArray(raw ?: "[]")
+        (0 until array.length()).mapNotNull { index ->
+            array.optString(index).takeIf { it.isNotBlank() }
+        }.take(100)
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun writeRecentQueue(items: List<String>): String {
+    val array = JSONArray()
+    items.take(100).forEach { array.put(it) }
+    return array.toString()
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +89,14 @@ fun DriveReelsApp() {
     var bookmarks by remember { mutableStateOf(prefs.getStringSet("bookmarks", emptySet())?.toSet() ?: emptySet()) }
     var flags by remember { mutableStateOf(prefs.getStringSet("flags", emptySet())?.toSet() ?: emptySet()) }
     var history by remember { mutableStateOf(prefs.getStringSet("history", emptySet())?.toList() ?: emptyList()) }
+    // Separate 100-reel cooldowns for Normal and Flagged feeds; stored as ordered JSON arrays.
+    var recentNormal by remember {
+        mutableStateOf(readRecentQueue(prefs.getString("recent_normal", "[]")))
+    }
+    var recentFlagged by remember {
+        mutableStateOf(readRecentQueue(prefs.getString("recent_flagged", "[]")))
+    }
+    var feedVideos by remember { mutableStateOf<List<ReelVideo>>(emptyList()) }
     var shuffle by remember { mutableStateOf(true) }
     var loopVideo by remember { mutableStateOf(true) }
     var muted by remember { mutableStateOf(false) }
@@ -110,19 +136,56 @@ fun DriveReelsApp() {
 
     LaunchedEffect(folderUri) { folderUri?.let { scanFolder(it) } }
 
-    val feedVideos = remember(videos, flags, feedMode, shuffle, refreshKey) {
-        val base = if (feedMode == FeedMode.FLAGGED) videos.filter { flags.contains(it.uri.toString()) } else videos
-        if (shuffle) base.shuffled() else base
+    fun makeNextFeedCycle(): List<ReelVideo> {
+        val base = if (feedMode == FeedMode.FLAGGED) {
+            videos.filter { flags.contains(it.uri.toString()) }
+        } else {
+            videos
+        }
+        val recent = if (feedMode == FeedMode.FLAGGED) recentFlagged else recentNormal
+        val eligible = base.filterNot { it.uri.toString() in recent }
+        // If the collection has 100 or fewer items, repeats are eventually unavoidable.
+        // Still avoid immediately replaying the most recently watched item where possible.
+        val fallback = if (eligible.isEmpty()) {
+            base.filterNot { it.uri.toString() == recent.firstOrNull() }
+        } else eligible
+        return if (shuffle) fallback.shuffled() else fallback
     }
+
+    LaunchedEffect(videos, flags, feedMode, shuffle, refreshKey) {
+        feedVideos = makeNextFeedCycle()
+    }
+
     val pagerState = rememberPagerState(pageCount = { feedVideos.size })
     val currentIndex = pagerState.currentPage.coerceIn(0, (feedVideos.size - 1).coerceAtLeast(0))
     val currentVideo = feedVideos.getOrNull(currentIndex)
 
-    LaunchedEffect(currentVideo?.uri) {
+    // Count a reel when it becomes the active page. A single visit is counted once.
+    LaunchedEffect(currentVideo?.uri, feedMode) {
         currentVideo?.let { v ->
             val id = v.uri.toString()
             history = (listOf(id) + history.filterNot { it == id }).take(500)
             prefs.edit().putStringSet("history", history.toSet()).apply()
+
+            if (feedMode == FeedMode.FLAGGED) {
+                recentFlagged = (listOf(id) + recentFlagged.filterNot { it == id }).take(100)
+                prefs.edit().putString("recent_flagged", writeRecentQueue(recentFlagged)).apply()
+            } else {
+                recentNormal = (listOf(id) + recentNormal.filterNot { it == id }).take(100)
+                prefs.edit().putString("recent_normal", writeRecentQueue(recentNormal)).apply()
+            }
+        }
+    }
+
+    // When the shuffled deck is exhausted, create another deck excluding the last 100
+    // watched reels, then return to its first item.
+    LaunchedEffect(pagerState.currentPage, feedVideos.size, feedMode) {
+        if (feedVideos.isNotEmpty() && pagerState.currentPage >= feedVideos.lastIndex) {
+            val nextCycle = makeNextFeedCycle()
+            if (nextCycle.isNotEmpty()) {
+                feedVideos = nextCycle
+                pagerState.scrollToPage(0)
+            }
         }
     }
 
